@@ -1,0 +1,88 @@
+version: 2
+
+models:
+
+  - name: dim_date
+    description: "Calendar dimension for time-based analytics."
+    columns:
+      - name: DATE_KEY
+        data_tests:
+          - unique
+          - not_null
+
+  - name: dim_customer
+    description: "Customer dimension containing current customer attributes using SCD Type 1."
+    columns:
+      - name: CUSTOMER_ID
+        data_tests:
+          - unique
+          - not_null
+
+  - name: dim_plan
+    description: "Subscription plan dimension."
+    columns:
+      - name: PLAN_ID
+        data_tests:
+          - unique
+          - not_null
+
+  - name: stg_subscription_history
+    description: "Historical subscription versions with SCD Type 2 validity intervals."
+    columns:
+      - name: SUBSCRIPTION_SK
+        data_tests:
+          - unique
+          - not_null
+
+  - name: fct_monthly_subscription
+    description: "Month-end subscription state and recurring revenue based on captured historical versions."
+    columns:
+      - name: SUBSCRIPTION_ID
+        data_tests:
+          - not_null
+      - name: MONTH_END_DATE
+        data_tests:
+          - not_null
+      - name: MRR
+        data_tests:
+          - not_null
+          - non_negative
+
+  - name: fct_monthly_revenue
+    description: "Monthly company-level MRR, ARR, active customers, active subscriptions and ARPA by currency."
+
+  - name: int_customer_monthly_revenue
+    description: "Monthly recurring revenue aggregated by customer and currency."
+
+  - name: int_customer_revenue_movement
+    description: "Customer revenue movement classification based on observed monthly history."
+    columns:
+      - name: MOVEMENT_TYPE
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values:
+                  - BASELINE
+                  - NEW
+                  - EXPANSION
+                  - CONTRACTION
+                  - CHURN
+                  - REACTIVATION
+                  - NO_CHANGE
+                  - UNKNOWN_GAP
+
+  - name: fct_monthly_revenue_retention
+    description: >
+      Monthly revenue movements, NRR, GRR and paying
+      customer churn by currency. Initial history is
+      incomplete for 10,442 subscriptions, which may
+      understate historical revenue and overstate
+      retention. Only completed months are included.
+    columns:
+      - name: MONTH_END_DATE
+        data_tests:
+          - not_null
+      - name: CURRENCY
+        data_tests:
+          - not_null

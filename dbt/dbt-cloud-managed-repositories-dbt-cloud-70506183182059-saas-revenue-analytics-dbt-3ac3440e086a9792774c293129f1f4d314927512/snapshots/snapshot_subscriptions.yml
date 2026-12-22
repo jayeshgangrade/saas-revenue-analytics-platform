@@ -1,0 +1,10 @@
+version: 2
+
+snapshots:
+  - name: snapshot_subscriptions
+    relation: ref('stg_subscriptions')
+
+    config:
+      unique_key: SUBSCRIPTION_ID
+      strategy: timestamp
+      updated_at: UPDATED_AT

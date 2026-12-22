@@ -1,0 +1,42 @@
+version: 2
+
+sources:
+  - name: silver
+    description: "Cleaned and validated SaaS business data"
+    database: SAAS_ANALYTICS_DB
+    schema: SILVER
+
+    # Default freshness configuration
+    config:
+      loaded_at_field: PROCESSED_AT
+      freshness:
+        warn_after:
+          count: 24
+          period: hour
+        error_after:
+          count: 48
+          period: hour
+
+    tables:
+      - name: customers
+
+      - name: plans
+        config:
+          freshness: null
+
+      - name: subscriptions
+      - name: invoices
+      - name: payments
+      - name: product_usage
+      - name: support_tickets
+
+      - name: subscription_versions
+        config:
+          freshness: null
+
+  - name: gold
+    database: SAAS_ANALYTICS_DB
+    schema: GOLD
+    tables:
+      - name: dim_subscription_history
+        description: "Captured subscription history with SCD Type 2 validity intervals."

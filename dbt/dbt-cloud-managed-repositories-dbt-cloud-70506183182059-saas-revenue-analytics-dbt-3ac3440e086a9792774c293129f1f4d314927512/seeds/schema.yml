@@ -1,0 +1,13 @@
+version: 2
+
+seeds:
+  - name: country_region
+    columns:
+      - name: COUNTRY
+        data_tests:
+          - unique
+          - not_null
+
+      - name: REGION
+        data_tests:
+          - not_null

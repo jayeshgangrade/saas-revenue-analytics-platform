@@ -1,0 +1,13 @@
+version: 2
+
+models:
+  - name: fct_payments
+    columns:
+      - name: PAYMENT_ID
+        data_tests:
+          - unique
+          - not_null
+
+      - name: PAYMENT_AMOUNT
+        data_tests:
+          - non_negative

@@ -1,0 +1,75 @@
+version: 2
+
+models:
+
+  # Customer staging model
+  - name: stg_customers
+    description: >
+      Cleaned customer information sourced from Snowflake Silver.
+      Contains one record per customer.
+
+    columns:
+      - name: CUSTOMER_ID
+        description: "Unique identifier for each customer."
+        data_tests:
+          - unique
+          - not_null
+
+      - name: CUSTOMER_NAME
+        description: "Full name of the customer."
+
+      - name: COUNTRY
+        description: "Country associated with the customer."
+
+      - name: SIGNUP_DATE
+        description: "Date when the customer registered."
+
+  # Subscription staging model
+  - name: stg_subscriptions
+    description: >
+      Current subscription information, including active and
+      cancelled subscriptions. Contains one record per subscription.
+
+    columns:
+      - name: SUBSCRIPTION_ID
+        description: "Unique identifier for each subscription."
+        data_tests:
+          - unique
+          - not_null
+
+      - name: CUSTOMER_ID
+        description: "Identifier of the customer owning the subscription."
+        data_tests:
+          - not_null
+          - relationships:
+              arguments:
+                to: ref('stg_customers')
+                field: CUSTOMER_ID
+
+      - name: PLAN_ID
+        description: "Identifier of the current subscription plan."
+
+      - name: START_DATE
+        description: "Date when the subscription started."
+
+      - name: CANCELLATION_DATE
+        description: "Cancellation date. Null for active subscriptions."
+
+      - name: SUBSCRIPTION_STATUS
+        description: "Current status of the subscription."
+        data_tests:
+          - not_null
+          - accepted_values:
+              arguments:
+                values: ['ACTIVE', 'CANCELLED']
+
+      - name: MONTHLY_AMOUNT
+        description: "Monthly recurring subscription charge."
+        data_tests:
+          - non_negative
+
+      - name: CURRENCY
+        description: "Currency of the subscription charge."
+
+      - name: UPDATED_AT
+        description: "UTC timestamp of the latest subscription change."

@@ -1,0 +1,38 @@
+
+# Python environment and cache
+.venv/
+venv/
+__pycache__/
+*.pyc
+
+# Environment variables and credentials
+.env
+.env.*
+!.env.example
+*.pem
+*.p8
+*.key
+*.pfx
+profiles.yml
+credentials.json
+secrets.json
+
+# Generated data and local generator state
+data/
+generator_state.json
+
+# dbt generated files
+target/
+logs/
+dbt_packages/
+.user.yml
+
+# Downloaded backup archives
+*.zip
+
+# Operating system files
+.DS_Store
+
+# IDE settings
+.vscode/
+.idea/

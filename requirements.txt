@@ -1,0 +1,7 @@
+pandas
+numpy
+faker
+pyarrow
+azure-storage-blob
+azure-identity
+python-dotenv
