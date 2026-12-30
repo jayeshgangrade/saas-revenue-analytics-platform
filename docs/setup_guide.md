@@ -230,7 +230,7 @@ data_generator/
 5. Confirm that the expected files were generated.
 6. Upload the files to the Azure landing container.
 
-The original historical dataset contained approximately 1.76 million records.
+The original historical dataset contained 1,758,400 source records across seven business entities. Subsequent incremental batches added 52,571 records, bringing the verified Bronze ingestion inventory to 1,810,971 source records.
 
 Generated files and local generator state are excluded from version control.
 
@@ -407,14 +407,39 @@ Review:
 
 [Subscription History SCD2](../snowflake/06_gold/subscription_history_scd2.sql)
 
-The Gold subscription history view derives historical validity intervals from received subscription versions.
+The Gold subscription history view combines captured subscription versions with evidence-based reconstructed initial active versions and derives SCD Type 2 validity intervals.
+
+### Subscription History Prerequisites
+
+Before creating or updating the subscription history view:
+
+- Complete initial Silver subscription and invoice processing.
+- Initialize SILVER.SUBSCRIPTION_VERSIONS.
+- Ensure SILVER.INVOICES contains the validated historical invoice records.
+- Verify subscription version uniqueness.
+- Confirm source timestamp normalization and source filename metadata.
+
+The historical reconstruction depends on known synthetic source generation rules and matching invoice evidence.
+
+### Subscription History Validation
 
 Validate:
 
 - Unique historical surrogate keys.
-- One current version per subscription.
-- Valid historical interval boundaries.
+- Unique subscription-version timestamps.
+- Exactly one current version per subscription.
+- Valid and continuous historical interval boundaries.
 - Consistency of current-record indicators.
+- Captured and reconstructed version provenance.
+- Preservation of original captured subscription versions.
+- Consistency with current Silver subscription records.
+- Current recurring revenue reconciliation.
+
+The verified project dataset contains 61,680 captured versions and 10,442 reconstructed initial active versions, resulting in 72,122 historical dimension records across 61,200 distinct subscriptions.
+
+Record counts may differ when generating a new dataset.
+
+Reconstructed versions are inferred historical states, not originally captured source events. Bronze and Silver source records are preserved.
 
 ### Dynamic Tables
 
@@ -520,6 +545,42 @@ Scheduled dbt execution is disabled in the current implementation.
 
 Further details are available in the [dbt Implementation](dbt_implementation.md) document.
 
+### Controlled Recovery When dbt Cloud Is Unavailable
+
+The repository provides a native Snowflake SQL recovery workflow for refreshing the affected historical revenue models when the original dbt Cloud execution environment is unavailable.
+
+Review:
+
+- [Subscription History SCD Type 2](../snowflake/06_gold/subscription_history_scd2.sql)
+- [Retention Model Recovery](../snowflake/08_validation_and_optimization/retention_model_refresh.sql)
+
+#### Recovery Prerequisites
+
+- The original dbt production models must already exist in DBT_PROD.
+- The corrected Gold subscription history view must be deployed and validated.
+- DBT_PROD_ROLE must retain the required source access, warehouse permissions, and production table privileges.
+- Ingestion, task processing, and dbt execution must be idle.
+- Existing production table structures must match the recovery script's target column definitions.
+
+#### Recovery Execution Sequence
+
+1. Verify corrected Gold subscription history and current-state consistency.
+2. Review the recovery script before execution.
+3. Execute Section 1 to configure and verify the production session.
+4. Confirm the existing staging view reflects the corrected subscription history.
+5. Execute the complete transactional block in Section 2.
+6. Confirm successful completion of the transactional refresh.
+7. Execute Sections 3 through 6 to review model counts, revenue movements, retention metrics, and object ownership.
+8. Validate analytical results and refresh the existing dashboards.
+
+The recovery script refreshes FCT_MONTHLY_SUBSCRIPTION, FCT_MONTHLY_REVENUE, and FCT_MONTHLY_REVENUE_RETENTION using INSERT OVERWRITE within a single transaction.
+
+Processing and validation failures trigger rollback.
+
+The recovery script does not create missing dbt production objects or replace the original dbt deployment architecture. It is not a standalone installation package or a general replacement for dbt build.
+
+The original dbt models and reusable macros remain the canonical analytical transformation definitions.
+
 ---
 
 ## 17. Snowsight Dashboard Configuration
@@ -558,7 +619,11 @@ Dashboard screenshots are available in the dashboard directory.
 
 The repository provides screenshots of the implemented dashboard rather than an automated dashboard deployment package.
 
-Historical retention metrics are subject to the documented subscription history coverage limitation.
+Historical retention metrics incorporate captured subscription versions and evidence-based reconstructed initial active states.
+
+The dashboard distinguishes current revenue metrics from completed-month historical metrics and includes revenue movement analysis and retention performance relative to a 100% benchmark.
+
+Reconstruction assumptions and remaining limitations are documented in [Data Quality and Recovery](data_quality_and_recovery.md).
 
 ---
 
@@ -573,6 +638,8 @@ Review the following validation worksheets.
 | [Historical Revenue Validation](../snowflake/08_validation_and_optimization/historical_revenue_validation.sql) | Historical revenue consistency |
 | [Project Inventory](../snowflake/08_validation_and_optimization/project_inventory.sql) | Database object and record inventory |
 | [dbt Production Validation](../snowflake/07_dbt_integration/dbt_production_validation.sql) | Production model verification |
+| [Subscription History SCD Type 2](../snowflake/06_gold/subscription_history_scd2.sql) | Historical reconstruction and subscription history integrity |
+| [Retention Model Recovery](../snowflake/08_validation_and_optimization/retention_model_refresh.sql) | Controlled production refresh and historical revenue reconciliation |
 
 ### Validation Checklist
 
@@ -589,6 +656,8 @@ Review the following validation worksheets.
 - [ ] Revenue metrics reconcile across analytical layers.
 - [ ] Payment counts and statuses reconcile.
 - [ ] Dashboard metrics reflect the intended reporting scope.
+- [ ] Captured and reconstructed historical version provenance is validated.
+- [ ] Historical revenue recovery checks pass if the native Snowflake recovery workflow is used.
 
 Record counts may differ from the original project if generation parameters, execution dates, or incremental batch counts differ.
 
@@ -608,6 +677,9 @@ Record counts may differ from the original project if generation parameters, exe
 | dbt permission error | Verify service user roles, source grants, and schema privileges |
 | Source freshness failure | Review upstream processing timestamps and ingestion status |
 | Historical revenue discrepancies | Inspect subscription version coverage and month-end validity logic |
+| dbt Cloud execution unavailable | Review the controlled retention model recovery workflow if existing production models need a historical refresh |
+| Percentage calculation discrepancy | Review intermediate numeric precision and the reusable percentage macro |
+| Historical reconstruction discrepancy | Verify source filename eligibility, subscription timestamps, matching invoice evidence, and version provenance |
 
 The timezone recovery worksheet documents a specific historical incident.
 
@@ -666,7 +738,10 @@ Important considerations:
 - A fresh deployment from the exported repository has not been tested.
 - Some SQL worksheets contain development experiments and earlier object definitions.
 - The environment-variable-based Azure upload configuration requires local validation.
-- The original dataset contains incomplete historical subscription coverage.
+- Historical subscription reconstruction depends on known synthetic source generation rules and supporting invoice evidence.
+- Reconstructed historical states are not equivalent to originally captured source events.
+- The native Snowflake retention recovery workflow requires existing production analytical objects and does not provide a complete dbt deployment replacement.
+- The complete dbt test suite was not rerun after the native Snowflake historical revenue recovery.
 - Source generation and ingestion are manually initiated.
 - The dbt Cloud connection must be configured separately.
 - Dashboard deployment is not automated.
