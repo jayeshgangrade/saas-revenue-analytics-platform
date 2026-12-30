@@ -17,6 +17,9 @@ The validation framework is designed to prevent invalid records from entering an
 - Diagnosed a timezone-related validation failure affecting 1,415 records.
 - Reprocessed affected records and verified business key and subscription version completeness for the recovery scope.
 - Reconciled revenue and payment metrics across Snowflake and dbt.
+- Reconstructed 10,442 missing initial subscription versions using known synthetic source generation rules and matching invoice evidence.
+- Refreshed affected production revenue models directly in Snowflake using transactional processing and validation.
+- Identified and corrected premature rounding in the reusable dbt percentage macro.
 
 ---
 
@@ -514,24 +517,196 @@ Further implementation details are available in the [dbt Implementation](dbt_imp
 
 ---
 
-## 18. Known Historical Data Limitation
+## 18. Engineering Case Study: Historical Subscription Recovery
 
-Although structural and reconciliation checks passed, initial subscription history remains incomplete for 10,442 cancelled subscriptions.
+### Incident Summary
 
-These subscriptions lack some historical active-state versions preceding their first available cancelled-state version.
+Although the original structural and reconciliation checks passed, the initial subscription history lacked active-state versions for 10,442 cancelled subscriptions.
+
+This caused historical revenue and customer retention metrics to misrepresent the earlier subscription lifecycle.
+
+The issue was separate from the timezone-related recovery incident.
+
+### Root Cause
+
+The historical subscription generator exported the final available subscription state rather than every lifecycle event.
+
+For initially cancelled subscriptions, UPDATED_AT represented the cancellation date rather than the subscription start date.
+
+Consequently, their first available historical version was a cancelled subscription, even though earlier invoice records demonstrated billing activity.
 
 ### Analytical Impact
 
-- Historical MRR may be understated.
-- Historical churn may be underrepresented.
-- Revenue contraction may be underrepresented.
-- Retention metrics may be overstated.
+- Historical MRR was understated for affected reporting periods.
+- Customer churn and revenue contraction were underrepresented.
+- Gross and net revenue retention metrics were overstated.
+- Revenue movement classification did not fully reflect the earlier subscription lifecycle.
 
-This limitation is separate from the timezone-related recovery incident.
+### Evidence-Based Reconstruction
 
-The timezone recovery restored affected records already available in Bronze. It did not reconstruct historical versions that were absent from the original source dataset.
+The investigation established reconstruction eligibility using known synthetic source generation rules and historical invoices.
 
-Completing historical subscription coverage requires a separate backfill process.
+Reconstruction required:
+
+1. An earliest captured subscription version with cancelled status.
+2. A cancellation date occurring after the subscription start date.
+3. A historical subscription source file.
+4. An UPDATED_AT date consistent with the cancellation date.
+5. A matching invoice on the subscription start date.
+6. Matching customer, plan, subscription amount, and currency.
+7. No conflicting invoice business attributes during the reconstructed period.
+
+Subscriptions cancelled on their start date were excluded because they did not have a positive-length active interval under the source's date-level semantics.
+
+### Corrective Implementation
+
+The original GOLD.DIM_SUBSCRIPTION_HISTORY view was updated to combine captured and evidence-based reconstructed versions.
+
+The corrected implementation:
+
+- Preserves all captured subscription versions.
+- Reconstructs eligible initial active states.
+- Retains deterministic surrogate keys for captured versions.
+- Derives validity intervals using LEAD().
+- Maintains exactly one current version per subscription.
+- Identifies version provenance through VERSION_ORIGIN.
+- Preserves the current Silver subscription state.
+
+Bronze and Silver source records were not modified.
+
+### Version Provenance
+
+| Origin | Meaning |
+|---|---|
+| CAPTURED | Subscription state supplied by the original source |
+| RECONSTRUCTED | Earlier active state inferred from supporting evidence |
+
+Reconstructed versions must not be interpreted as originally captured source events.
+
+### Recovery Results
+
+| Metric | Result |
+|---|---:|
+| Captured subscription versions | 61,680 |
+| Reconstructed initial active versions | 10,442 |
+| Total subscription history versions | 72,122 |
+| Distinct subscriptions | 61,200 |
+| Distinct surrogate keys | 72,122 |
+| Current versions | 61,200 |
+| Historical versions | 10,922 |
+| Monthly subscription fact records | 556,638 |
+| Customer-month revenue records | 384,117 |
+| Monthly reporting periods | 35 |
+
+### Historical Integrity Validation
+
+The corrected dimension was evaluated for:
+
+- Surrogate key uniqueness.
+- Subscription version uniqueness.
+- Exactly one current version per subscription.
+- Valid and continuous historical intervals.
+- Current flag consistency.
+- Correct captured and reconstructed provenance.
+- Preservation of all original captured records.
+- Consistency with current Silver subscription records.
+- Current revenue reconciliation.
+
+The corrected implementation preserved the current business state while improving earlier historical coverage.
+
+### Production Model Recovery Without dbt Cloud
+
+Because dbt Cloud execution was unavailable, the affected production reporting tables were refreshed directly in Snowflake.
+
+The existing production models were retained:
+
+- DBT_PROD.FCT_MONTHLY_SUBSCRIPTION
+- DBT_PROD.FCT_MONTHLY_REVENUE
+- DBT_PROD.FCT_MONTHLY_REVENUE_RETENTION
+
+Dependent staging and intermediate views remained in place.
+
+The recovery workflow used INSERT OVERWRITE statements within a single transaction under DBT_PROD_ROLE.
+
+This approach preserved the existing table objects, ownership, access permissions, and dashboard dependencies.
+
+Before committing, the recovery workflow validated:
+
+- Subscription-month fact grain.
+- Monthly recurring revenue business rules.
+- Baseline revenue movement classification.
+- Revenue reconciliation across the three analytical tables.
+- Opening and closing MRR continuity.
+- Revenue movement reconciliation.
+- Retention metric ranges.
+- Customer churn consistency.
+
+Processing failures trigger transaction rollback.
+
+### Percentage Precision Correction
+
+Comparison testing identified an additional discrepancy of 0.01 percentage points in the May 2025 NRR result.
+
+The original dbt macro divided the numerator by the denominator before multiplying by 100.
+
+Intermediate numeric rounding affected the final result.
+
+The corrected macro multiplies by 100 before division:
+
+```sql
+ROUND(
+    100.0 * numerator / NULLIF(denominator, 0),
+    2
+)
+```
+
+| Calculation | May 2025 NRR |
+|---|---:|
+| Original production calculation | 103.10% |
+| Corrected calculation | 103.09% |
+
+The correction was applied to the reusable dbt macro and the equivalent native Snowflake recovery expressions.
+
+Payment success and failure percentage calculations were also reviewed. No differences were identified for the current payment dataset.
+
+### November 2026 Business Metrics
+
+| Metric | Before Correction | After Correction |
+|---|---:|---:|
+| Closing MRR | $3,122,960 | $3,122,960 |
+| Churned MRR | $0 | $44,822 |
+| Contraction MRR | $0 | $65,782 |
+| Net Revenue Retention | 105.73% | 101.59% |
+| Gross Revenue Retention | 100.00% | 96.11% |
+| Customer Churn Rate | 0.00% | 2.40% |
+| Churned Customers | 0 | 700 |
+
+The corrected results provide a more complete representation of historical customer lifecycle activity.
+
+### Post-Recovery Verification
+
+Production outputs were compared against the independently prepared experimental reconstruction models.
+
+The monthly subscription facts and monthly retention facts were checked in both directions using SQL set comparisons.
+
+The corrected dashboards were refreshed using the original production analytical objects.
+
+Experimental reconstruction objects were subsequently removed to avoid maintaining duplicate analytical implementations.
+
+The native Snowflake recovery validations were performed successfully. The complete dbt test suite was not rerun through dbt Cloud during this recovery.
+
+### Remaining Assumptions and Limitations
+
+- Historical reconstruction relies on known synthetic source generation rules and matching invoice evidence.
+- Missing historical states are not inferred when sufficient supporting evidence is unavailable.
+- Historical invoice generation is capped at eight invoices per subscription. Missing invoices are therefore not used to determine cancellation dates.
+- Reconstructed states represent inferred initial subscription versions rather than captured source events.
+- Late-arriving captured versions or corrected invoice evidence may affect future reconstruction eligibility.
+- Complete source lifecycle event generation would reduce the need for downstream reconstruction.
+
+The timezone incident recovery and the historical subscription recovery address different data quality problems.
+
+The timezone recovery restored rejected records already available in Bronze. The historical subscription recovery reconstructed eligible missing business states at the Gold analytical layer.
 
 ---
 
@@ -579,7 +754,8 @@ It does not prove that every historical business event was captured.
 | [Timezone Fix and Data Recovery](../snowflake/08_validation_and_optimization/timezone_fix_and_data_recovery.sql) | Corrective changes and recovery |
 | [Final Project Validation](../snowflake/08_validation_and_optimization/final_project_validation.sql) | Final integrity and reconciliation checks |
 | [Historical Revenue Validation](../snowflake/08_validation_and_optimization/historical_revenue_validation.sql) | Historical analytical validation |
-
+| [Subscription History SCD Type 2](../snowflake/06_gold/subscription_history_scd2.sql) | Historical reconstruction, provenance and validity interval validation |
+| [Retention Model Recovery](../snowflake/08_validation_and_optimization/retention_model_refresh.sql) | Transactional production model refresh and revenue reconciliation without dbt Cloud |
 ---
 
 ## 21. Future Enhancements
@@ -590,7 +766,9 @@ It does not prove that every historical business event was captured.
 - Dedicated replay and backfill workflows.
 - Automated timezone boundary regression tests.
 - Comprehensive task execution monitoring.
-- Historical subscription coverage validation.
+- Complete historical subscription lifecycle event generation.
+- Preservation of all valid source versions during initial Silver history loading.
+- Automated regression tests for historical reconstruction and percentage calculation precision.
 - CI/CD integration for data quality checks.
 
 ---

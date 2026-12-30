@@ -11,6 +11,8 @@ While Snowflake handles raw data ingestion, incremental processing, business rec
 
 The production dbt models serve as the primary data source for Snowsight dashboards.
 
+The original analytical models were developed and deployed through dbt Cloud. After dbt Cloud execution became unavailable, a controlled native Snowflake SQL recovery workflow refreshed the affected historical revenue models while preserving the original dbt architecture.
+
 ### Implementation Highlights
 
 - Modular staging and intermediate models.
@@ -82,7 +84,9 @@ The dbt project references validated Snowflake datasets rather than directly pro
 
 - DIM_SUBSCRIPTION_HISTORY
 
-The Gold subscription history view provides historical subscription versions and validity intervals for point-in-time revenue analysis.
+The Gold subscription history view provides captured and evidence-based reconstructed subscription versions with validity intervals for point-in-time revenue analysis.
+
+The corrected view distinguishes original source versions from reconstructed initial active states through VERSION_ORIGIN. The existing staging model explicitly selects its required columns, allowing the correction to preserve downstream model compatibility.
 
 ### Source Freshness
 
@@ -271,11 +275,45 @@ A reusable percentage calculation macro supports metrics such as:
 - Gross Revenue Retention.
 - Customer churn rate.
 
-The macro handles denominator protection to avoid division-by-zero errors.
+The macro handles denominator protection using NULLIF to avoid division-by-zero errors.
 
-Arithmetic expressions are grouped explicitly to preserve the intended calculation order.
+### Percentage Precision Correction
 
-Centralizing these calculations reduces inconsistent metric definitions across models.
+During historical revenue recovery, production-versus-validation comparison testing identified a 0.01 percentage-point difference in the May 2025 NRR calculation.
+
+The original macro divided the numerator by the denominator before multiplying by 100, allowing intermediate numeric rounding to affect the final percentage.
+
+The corrected macro multiplies the numerator by 100 before division and applies rounding at the end of the calculation.
+
+```sql
+{% macro calculate_percentage(numerator, denominator, precision=2) %}
+
+    ROUND(
+        (
+            100.0 * ({{ numerator }})
+        ) / NULLIF(
+            ({{ denominator }}), 0
+        ),
+        {{ precision }}
+    )
+
+{% endmacro %}
+```
+
+### Correction Results
+
+| Calculation | May 2025 NRR |
+|---|---:|
+| Original calculation | 103.10% |
+| Corrected calculation | 103.09% |
+
+The macro is shared by fct_payment_performance and fct_monthly_revenue_retention.
+
+Dependency analysis and comparison testing confirmed that the corrected formula did not change payment success or failure percentage results for the current dataset.
+
+The equivalent native Snowflake calculations used during production recovery were also updated.
+
+Centralizing percentage calculation logic improves metric consistency, precision, and maintainability across analytical models.
 
 ---
 
@@ -363,10 +401,18 @@ Cancelled subscriptions contribute zero recurring revenue for periods in which t
 |---|---:|
 | First reporting month | January 2024 |
 | Last completed reporting month | November 2026 |
-| Subscription-month records | 510,128 |
-| Customer-month-currency records | 358,170 |
+| Monthly reporting periods | 35 |
+| Captured subscription versions | 61,680 |
+| Reconstructed subscription versions | 10,442 |
+| Total subscription history versions | 72,122 |
+| Subscription-month records | 556,638 |
+| Customer-month-currency records | 384,117 |
 
-Only completed reporting months are included in the historical reporting output captured during final validation.
+Only completed reporting months are included in the historical reporting output.
+
+The corrected historical dataset includes original captured subscription versions and eligible reconstructed initial active versions from the Gold dimension.
+
+Reconstruction improved historical revenue coverage without modifying the original Bronze and Silver source records or changing the monthly subscription model's business grain.
 
 ---
 
@@ -414,26 +460,39 @@ The formula applies to reporting periods with sufficient consecutive history.
 | GRR | (Opening MRR - Contraction - Churn) / Opening MRR |
 | Customer Churn | Churned customers / Opening active customers |
 
-Percentage calculations multiply the resulting ratios by 100.
+Percentage calculations multiply the numerator by 100 before division and apply rounding to the final result to reduce intermediate rounding errors.
 
-New customer revenue is excluded from retention calculations because retention measures the performance of the existing customer base.
+New customer revenue and reactivation revenue are excluded from the implemented retention calculations because these metrics measure revenue retained from the opening paying customer base.
 
-### Historical Coverage Limitation
+### Historical Coverage Correction
 
-The initial subscription history is incomplete for 10,442 cancelled subscriptions, approximately 17.06% of the final distinct subscription population.
+The initial subscription dataset lacked active-state history for 10,442 cancelled subscriptions, approximately 17.06% of the final distinct subscription population.
 
-For these subscriptions, the earliest available version begins after the original subscription start date.
+The original historical generator represented initially cancelled subscriptions using their cancellation dates as version timestamps. This omitted their earlier active subscription states.
 
-Consequently:
+The Gold SCD Type 2 dimension was corrected using known synthetic source generation rules and matching invoice evidence.
 
-- Historical active subscription periods may be missing.
-- Historical MRR may be understated.
-- Churn and contraction events may be underrepresented.
-- Retention metrics may be overstated.
+The corrected dimension preserves captured source versions and explicitly identifies reconstructed initial active versions.
 
-The absence of detected consecutive-month gaps does not establish complete initial subscription history.
+All downstream historical models continue to use the original Gold dimension and existing dbt staging interfaces.
 
-Historical backfill remains a future enhancement.
+### November 2026 Retention Results
+
+| Metric | Before Correction | After Correction |
+|---|---:|---:|
+| Closing MRR | $3,122,960 | $3,122,960 |
+| Net Revenue Retention | 105.73% | 101.59% |
+| Gross Revenue Retention | 100.00% | 96.11% |
+| Customer Churn Rate | 0.00% | 2.40% |
+| Churned MRR | $0 | $44,822 |
+| Contraction MRR | $0 | $65,782 |
+| Churned Customers | 0 | 700 |
+
+The correction improves historical reporting coverage while preserving the current subscription state.
+
+Reconstructed versions are evidence-based inferred records rather than original captured source events. The absence of detected consecutive-month gaps does not independently establish complete business history.
+
+Further details are available in [Data Quality and Recovery](data_quality_and_recovery.md).
 
 ---
 
@@ -552,6 +611,30 @@ This does not resolve source staleness and should not be treated as a recommende
 
 Scheduled dbt execution is disabled in the current implementation.
 
+### Controlled Production Recovery Without dbt Cloud
+
+After dbt Cloud execution became unavailable, the affected historical revenue models were refreshed directly in Snowflake using the existing transformation logic.
+
+The recovery refreshed three persisted production tables:
+
+- DBT_PROD.FCT_MONTHLY_SUBSCRIPTION
+- DBT_PROD.FCT_MONTHLY_REVENUE
+- DBT_PROD.FCT_MONTHLY_REVENUE_RETENTION
+
+The existing staging and intermediate views remained unchanged and reflected the updated upstream data.
+
+The recovery script uses INSERT OVERWRITE statements within a single transaction under DBT_PROD_ROLE. This preserves the existing table objects, ownership, access permissions, and dashboard dependencies.
+
+Revenue reconciliation, subscription grain validation, revenue movement consistency, and retention metric validation are performed before committing the transaction.
+
+Processing or validation failures trigger rollback.
+
+Implementation reference: [Retention Model Recovery](../snowflake/08_validation_and_optimization/retention_model_refresh.sql).
+
+The recovery workflow assumes the original production models already exist. It is a controlled maintenance procedure, not an alternative full dbt deployment system.
+
+The original dbt transformation definitions remain the canonical analytical model definitions.
+
 ---
 
 ## 18. Production Inventory
@@ -584,9 +667,13 @@ Production validation includes comparisons across Snowflake and dbt analytical o
 | Historical monthly revenue reconciliation | No mismatched months |
 | Selected development and production historical metrics | Matched |
 
-These checks establish consistency between the available datasets and implemented analytical models.
+These checks establish consistency between the available datasets and implemented analytical models at the time of the original dbt production deployment.
 
-They do not eliminate the documented historical coverage limitation.
+Following the historical subscription correction, production historical revenue models were refreshed and validated directly in Snowflake. The recovery included subscription-month uniqueness checks, monthly revenue reconciliation, retention metric validation, and comparisons against independently prepared reconstruction models.
+
+The development environment was not rebuilt as part of the native Snowflake production recovery, and the complete dbt test suite was not rerun through dbt Cloud.
+
+Successful reconciliation demonstrates analytical consistency but does not independently guarantee that every historical source event was originally captured.
 
 ---
 
@@ -612,7 +699,10 @@ A clean-room deployment of the exported project has not been tested.
 - Schedule production jobs after successful upstream ingestion.
 - Restore freshness gating within an automated pipeline.
 - Introduce automated source freshness notifications.
-- Complete missing historical subscription coverage.
+- Generate complete historical subscription lifecycle events at the source.
+- Preserve all valid historical subscription versions during initial Silver processing.
+- Introduce percentage precision regression tests.
+- Establish a reproducible dbt execution environment independent of the original dbt Cloud account.
 - Add unit tests for complex revenue movement scenarios.
 - Implement controlled historical backfill workflows.
 - Expand product engagement and customer lifetime value analytics.

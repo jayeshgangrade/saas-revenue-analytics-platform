@@ -38,6 +38,8 @@ Python and Faker are used to simulate the operational data of a subscription-bas
 | Support Tickets | JSON | 25,000 | 26,040 |
 | **Total** | | **1,758,400** | **1,810,971** |
 
+The historical dataset contained 1,758,400 source records. Subsequent incremental batches added 52,571 records, resulting in a verified Bronze inventory of 1,810,971 records.
+
 Bronze record counts include incremental updates and historical versions, rather than only distinct business entities.
 
 ### Subscription Plans
@@ -391,19 +393,20 @@ Subscription attributes change throughout the customer lifecycle.
 
 Maintaining only the latest subscription record would remove information required for historical revenue analysis.
 
-The platform separates current subscription state from historical subscription versions.
+The platform separates current subscription state from captured and reconstructed historical subscription versions.
 
 ### Current and Historical Storage
 
 | Object | Responsibility |
 |---|---|
 | SILVER.SUBSCRIPTIONS | Latest subscription state |
-| SILVER.SUBSCRIPTION_VERSIONS | Received subscription versions |
-| GOLD.DIM_SUBSCRIPTION_HISTORY | Derived SCD Type 2 history |
+| SILVER.SUBSCRIPTION_VERSIONS | Original captured subscription versions |
+| SILVER.INVOICES | Validated invoice evidence supporting historical reconstruction |
+| GOLD.DIM_SUBSCRIPTION_HISTORY | Derived SCD Type 2 history containing captured and reconstructed versions |
 
 ### Version Management
 
-Historical subscription versions are identified using:
+Captured subscription versions are identified using:
 
 - SUBSCRIPTION_ID
 - UPDATED_AT
@@ -412,16 +415,51 @@ The current Silver subscription record is updated only when the incoming version
 
 An older, late-arriving version can still be inserted into the historical version table without replacing the latest subscription state.
 
+### Historical Subscription Reconstruction
+
+The original synthetic historical dataset represented initially cancelled subscriptions using their cancellation dates as version timestamps, leaving their earlier active states unavailable in the captured subscription history.
+
+This affected historical MRR, churn, contraction, and retention calculations.
+
+The original Gold subscription history view was corrected using known synthetic source generation rules and matching historical invoice evidence.
+
+The reconstruction process:
+
+- Identifies eligible initially cancelled subscriptions.
+- Validates subscription start and cancellation dates.
+- Verifies historical source filename metadata.
+- Matches initial invoice evidence against subscription business attributes.
+- Excludes subscriptions with conflicting invoice evidence.
+- Excludes same-day cancellations without positive-length active intervals.
+- Reconstructs eligible initial active subscription versions.
+- Combines reconstructed versions with the original captured versions.
+
+The correction preserves the original Bronze and Silver records.
+
 ### SCD Type 2 Attributes
 
 | Attribute | Purpose |
 |---|---|
-| Subscription surrogate key | Identifies an individual historical version |
+| SUBSCRIPTION_SK | Deterministic surrogate key identifying an individual historical version |
 | VALID_FROM | Beginning of version validity |
 | VALID_TO | Exclusive end of version validity |
-| IS_CURRENT | Indicates the latest known version |
+| IS_CURRENT | Indicates the latest known subscription version |
+| VERSION_ORIGIN | Distinguishes CAPTURED and RECONSTRUCTED versions |
 
-The history view uses window functions to derive validity intervals from ordered subscription versions.
+The history view uses LEAD() to derive validity intervals from chronologically ordered subscription versions.
+
+A NULL VALID_TO identifies the latest version.
+
+IS_CURRENT identifies the latest subscription version rather than whether the subscription is commercially active. A cancelled subscription can therefore have IS_CURRENT = TRUE.
+
+### Version Provenance
+
+| Origin | Description |
+|---|---|
+| CAPTURED | Original subscription version received from the source |
+| RECONSTRUCTED | Initial active subscription state inferred from supporting evidence |
+
+Reconstructed versions are evidence-based historical states rather than original captured source events.
 
 ### Illustrative Example
 
@@ -435,7 +473,9 @@ This example illustrates the SCD Type 2 design and is not an extracted project r
 
 ### Late-Arriving Versions
 
-When an intermediate historical version arrives late, the history view recalculates validity intervals using the complete set of received versions.
+When an intermediate historical version arrives late, the history view recalculates validity intervals using the available subscription versions.
+
+Late-arriving versions and corrected invoice evidence may also change historical reconstruction eligibility.
 
 This supports historical correction without replacing the latest subscription state with an older version.
 
@@ -443,14 +483,35 @@ This supports historical correction without replacing the latest subscription st
 
 | Metric | Records |
 |---|---:|
-| Subscription versions | 61,680 |
+| Captured subscription versions | 61,680 |
+| Reconstructed initial active versions | 10,442 |
+| Total subscription history versions | 72,122 |
 | Distinct subscriptions | 61,200 |
-| Historical non-current versions | 480 |
+| Unique surrogate keys | 72,122 |
+| Historical non-current versions | 10,922 |
 | Current versions | 61,200 |
 
-The initial synthetic dataset does not contain complete historical versions for every cancelled subscription. Consequently, historical analysis is limited to the available version history.
+### Historical Integrity Validation
+
+The corrected subscription history was validated for:
+
+- Subscription version uniqueness.
+- Surrogate key uniqueness.
+- Exactly one current version per subscription.
+- Valid and continuous validity intervals.
+- Current flag consistency.
+- Version provenance.
+- Preservation of original captured versions.
+- Consistency with current Silver subscription records.
+- Current revenue reconciliation.
+
+The correction improves historical analytical coverage while preserving the current subscription state.
+
+Historical reconstruction depends on the documented synthetic source generation rules and supporting invoice evidence. It does not guarantee complete knowledge of every historical subscription event.
 
 **Implementation reference:** [Subscription History SCD2](../snowflake/06_gold/subscription_history_scd2.sql)
+
+Further reconstruction details and validation results are available in [Data Quality and Recovery](data_quality_and_recovery.md).
 
 ---
 
@@ -521,6 +582,28 @@ dbt consumes Silver datasets and Gold subscription history to build tested analy
 
 Snowsight dashboards use the production dbt models.
 
+### Controlled Historical Revenue Recovery
+
+Following the historical subscription correction, dbt Cloud execution was unavailable.
+
+Three existing production fact tables were refreshed directly in Snowflake using the existing dbt transformation logic:
+
+- FCT_MONTHLY_SUBSCRIPTION
+- FCT_MONTHLY_REVENUE
+- FCT_MONTHLY_REVENUE_RETENTION
+
+The recovery used INSERT OVERWRITE statements within a single transaction under DBT_PROD_ROLE, preserving existing table objects, ownership, access permissions, and dashboard dependencies.
+
+Revenue reconciliation and historical retention validation were performed before committing the transaction.
+
+The reusable dbt percentage calculation macro was also corrected to reduce intermediate numeric rounding errors.
+
+The original dbt models remain the canonical analytical transformation definitions. The native Snowflake recovery workflow is a controlled maintenance procedure rather than a replacement for dbt deployment.
+
+The complete dbt test suite was not rerun through dbt Cloud after this recovery.
+
+**Implementation reference:** [Retention Model Recovery](../snowflake/08_validation_and_optimization/retention_model_refresh.sql)
+
 Detailed dbt implementation is documented separately.
 
 ---
@@ -534,7 +617,9 @@ Detailed dbt implementation is documented separately.
 | Append-only Streams | Capture newly ingested source records | Stream retention and staleness require monitoring |
 | Transactional MERGE | Support incremental inserts and updates | More complex processing logic |
 | Task dependency graph | Maintain parent-child processing order | Requires failure monitoring and dependency management |
-| SCD Type 2 history | Support point-in-time subscription analysis | Additional historical storage and complexity |
+| SCD Type 2 history | Support point-in-time subscription analysis | Historical version management and validity interval complexity |
+| Evidence-based historical reconstruction | Recover eligible missing initial subscription states without modifying source records | Depends on synthetic source assumptions and supporting invoice evidence |
+| Transactional production recovery | Refresh existing analytical tables when dbt execution is unavailable | Requires existing production objects and consistency with canonical dbt logic |
 | Dynamic Tables | Automatically maintain current revenue aggregates | Refresh compute usage |
 | Separate dbt environments | Isolate development from production models | Additional roles and environment configuration |
 | Temporary SAS credentials | Enable Azure stage access without administrative consent | Requires credential renewal |
@@ -554,7 +639,10 @@ The following capabilities remain future enhancements:
 - Automated orchestration between Snowflake and dbt.
 - CI/CD deployment workflows.
 - Operational alerting and monitoring.
-- Complete historical subscription backfill.
+- Complete historical subscription lifecycle event generation at the source.
+- Preservation of all valid historical versions during initial Silver processing.
+- Automated regression tests for historical reconstruction and percentage calculation precision.
+- Reproducible dbt execution independent of the original dbt Cloud account.
 
 The exported Snowflake worksheets contain development, implementation, testing, validation, and recovery operations. They require review before execution and are not a fully automated deployment framework.
 
